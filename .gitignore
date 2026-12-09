@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.aws-sam/
+coverage/
+*.log
+# Secrets and local config must never be committed
+.env
+.env.*
+!.env.example
+samconfig.toml
+*.pem
+*.key
+.DS_Store

@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run check:secrets
+      - run: npm run build
+      - name: Lint CloudFormation
+        run: |
+          pip install --quiet cfn-lint
+          cfn-lint template.yaml deploy/github-oidc.yaml
+      - name: Generated page is committed and current
+        run: git diff --exit-code src/web/page.generated.ts

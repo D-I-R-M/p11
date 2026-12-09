@@ -1,0 +1,369 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Fog Mode. Predicts tomorrow's Indian Railways delays from today's running status and warns riders
+  which connection they will miss. EventBridge schedules drive Lambda; state lives in DynamoDB;
+  alerts go out through SNS. No secret is stored here: the data-provider key lives in SSM Parameter Store.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: prod
+    AllowedPattern: "^[a-z0-9-]{1,16}$"
+    Description: Deployment stage. Also the SSM path segment, /fogmode/<Stage>/.
+  OpsEmail:
+    Type: String
+    Default: ""
+    Description: Optional. Receives operational alarms (failures, low provider quota). Leave empty to skip.
+  WatchTrains:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[0-9A-Za-z,_/ -]{0,400}$"
+    Description: Optional comma-separated train numbers to poll even with no users, so the model keeps learning (uses provider quota).
+  QuotaResetDay:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 28
+    Description: Day of the month your data-provider plan renews.
+  MaxActiveJourneys:
+    Type: Number
+    Default: 15
+    MinValue: 1
+    Description: Cap on watched journeys, sized to the provider quota (see docs/OPERATIONS.md).
+  ProviderQuotaAlarmThreshold:
+    Type: Number
+    Default: 1500
+    Description: Alarm when fewer provider requests than this remain in the billing period.
+
+Conditions:
+  HasOpsEmail: !Not [!Equals [!Ref OpsEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 30
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref Table
+        TOPIC_ARN: !Ref AlertTopic
+        SECRET_PREFIX: !Sub "/fogmode/${Stage}"
+        WATCH_TRAINS: !Ref WatchTrains
+        QUOTA_RESET_DAY: !Ref QuotaResetDay
+        MAX_ACTIVE_JOURNEYS: !Ref MaxActiveJourneys
+        NODE_OPTIONS: --enable-source-maps
+        LOG_LEVEL: info
+
+Resources:
+  # ---------------------------------------------------------------- data
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+      DeletionProtectionEnabled: true
+
+  # ---------------------------------------------------------------- notifications
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Fog Mode
+      KmsMasterKeyId: alias/aws/sns
+
+  OpsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Fog Mode operations
+
+  OpsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasOpsEmail
+    Properties:
+      TopicArn: !Ref OpsTopic
+      Protocol: email
+      Endpoint: !Ref OpsEmail
+
+  OpsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref OpsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref OpsTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+
+  # ---------------------------------------------------------------- web + API
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+        DetailedMetricsEnabled: true
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogs.Arn
+        Format: >-
+          {"t":"$context.requestTime","ip":"$context.identity.sourceIp","m":"$context.httpMethod","p":"$context.path","s":$context.status,"ms":$context.responseLatency}
+
+  ApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      LoggingConfig:
+        LogGroup: !Ref ApiLogs
+      Description: Serves the web page and JSON API
+      CodeUri: dist/api
+      Handler: index.handler
+      Timeout: 29
+      Events:
+        Any:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: "/{proxy+}", Method: ANY }
+        Root:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /, Method: GET }
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref Table }
+        - Statement:
+            - Effect: Allow
+              Action: [sns:Subscribe, sns:Unsubscribe]
+              Resource: !Ref AlertTopic
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/fogmode/${Stage}/*"
+
+  # ---------------------------------------------------------------- scheduled jobs
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      LoggingConfig:
+        LogGroup: !Ref IngestLogs
+      Description: Polls live running status for watched trains within the provider budget
+      CodeUri: dist/ingest
+      Handler: index.handler
+      Timeout: 300
+      ReservedConcurrentExecutions: 1
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+        DestinationConfig:
+          OnFailure: { Type: SNS, Destination: !Ref OpsTopic }
+      Events:
+        Every15Min:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Description: Ingest live running status
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref Table }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt OpsTopic.TopicName }
+        - Statement:
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/fogmode/${Stage}/*"
+
+  MonitorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      LoggingConfig:
+        LogGroup: !Ref MonitorLogs
+      Description: Re-assesses watched journeys and sends alerts through SNS
+      CodeUri: dist/monitor
+      Handler: index.handler
+      Timeout: 300
+      ReservedConcurrentExecutions: 1
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+        DestinationConfig:
+          OnFailure: { Type: SNS, Destination: !Ref OpsTopic }
+      Events:
+        Every30Min:
+          Type: Schedule
+          Properties:
+            Schedule: rate(30 minutes)
+            Description: Check journeys and alert
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref Table }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt OpsTopic.TopicName }
+        - Statement:
+            - Effect: Allow
+              Action: sns:Unsubscribe
+              Resource: !Ref AlertTopic
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/fogmode/${Stage}/*"
+
+  EvaluateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      LoggingConfig:
+        LogGroup: !Ref EvaluateLogs
+      Description: Nightly scoring of forecasts against reality and model refit
+      CodeUri: dist/evaluate
+      Handler: index.handler
+      Timeout: 120
+      ReservedConcurrentExecutions: 1
+      EventInvokeConfig:
+        MaximumRetryAttempts: 1
+        DestinationConfig:
+          OnFailure: { Type: SNS, Destination: !Ref OpsTopic }
+      Events:
+        Nightly:
+          Type: Schedule
+          Properties:
+            Schedule: cron(30 20 * * ? *) # 02:00 IST
+            Description: Score and recalibrate
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref Table }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt OpsTopic.TopicName }
+
+  # ---------------------------------------------------------------- logs (bounded retention)
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+  IngestLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+  MonitorLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+  EvaluateLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  # ---------------------------------------------------------------- alarms
+  IngestErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Live-status ingestion is failing; predictions will go stale.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref IngestFunction }]
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  IngestNotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The 15-minute ingestion schedule has stopped invoking.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{ Name: FunctionName, Value: !Ref IngestFunction }]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref OpsTopic]
+
+  MonitorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alerting job is failing; users may miss warnings.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref MonitorFunction }]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  ApiServerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The API is returning 5xx responses.
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions: [{ Name: ApiId, Value: !Ref HttpApi }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  ProviderNotConfiguredAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The data-provider API key is missing from SSM (see docs/OPERATIONS.md, step 3).
+      Namespace: FogMode
+      MetricName: ProviderNotConfigured
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  ProviderQuotaLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Few provider requests remain this billing period; upgrade the plan or reduce watched journeys.
+      Namespace: FogMode
+      MetricName: QuotaRemaining
+      Statistic: Minimum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref ProviderQuotaAlarmThreshold
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+Outputs:
+  AppUrl:
+    Description: Open this in a browser
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/"
+  SecretParameterName:
+    Description: Store the data-provider key here (scripts/set-secret.ps1 or .sh)
+    Value: !Sub "/fogmode/${Stage}/railradar-api-key"
+  TableName:
+    Value: !Ref Table
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  OpsTopicArn:
+    Value: !Ref OpsTopic

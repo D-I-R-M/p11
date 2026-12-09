@@ -1,0 +1,36 @@
+name: Deploy
+# Manual, reviewed deploys. Authenticates to AWS with short-lived OIDC credentials:
+# there are NO long-lived AWS keys and NO secrets in this repository or its settings.
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Stage to deploy
+        default: prod
+permissions:
+  id-token: write
+  contents: read
+concurrency: deploy-${{ inputs.stage }}
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production # configure required reviewers on this environment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: aws-actions/setup-sam@v2
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: npm ci
+      - run: npm run validate
+      - run: npm run build
+      - name: Deploy
+        run: >
+          sam deploy --template-file template.yaml --stack-name fog-mode-${{ inputs.stage }}
+          --capabilities CAPABILITY_IAM --resolve-s3 --no-confirm-changeset --no-fail-on-empty-changeset
+          --parameter-overrides Stage=${{ inputs.stage }} OpsEmail=${{ vars.OPS_EMAIL }}
